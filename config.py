@@ -46,6 +46,7 @@ MIN_UNIVERSE_DAYS = 756
 # the slow (macro) layer
 N_MONTHS = 13                # monthly tokens: the current month-to-date + the 12 previous completed months
 LOOKBACK = 252               # daily lookback (about 12 months), the grid the monthly weights are projected onto
+STRIDE = 2                   # the long lookback is embedded every STRIDE-th day (halves the cost); the last RECENCY_DAYS days are used at full daily resolution
 MACRO_Z_DAYS = 1260          # trailing window (about 5 years) for the macro level z-scores
 WEEKLY_STEPS = (5, 10, 15, 20)   # weekly-ish changes of each macro series, entering the head as a summary
 
@@ -58,12 +59,12 @@ WEIGHT_DECAY = 1e-3
 BATCH_DAYS = 32
 STEPS = 300                  # maximum steps per refit (early-stopped on held-out IC)
 EVAL_EVERY = 50
-VAL_LEN = 126                # days before each refit held out for early stopping and the abstention gate
+VAL_LEN = 252                # days before each refit held out: the FIRST half selects the checkpoint, the SECOND half (never used for selection) decides whether the model speaks
 LR = 3e-3
 GRAD_CLIP = 1.0
 Y_CLIP = 4.0
-GATE_T = 1.5                 # the held-out IC must have t >= GATE_T or the model abstains for that block (forecast = 0, no trade)
-RECENCY_DAYS = 5             # the direct "recent days" path
+GATE_T = 1.65                # the IC of the selected checkpoint on the second half of the held-out window must have t >= GATE_T or the model abstains for that block (forecast = 0, no trade)
+RECENCY_DAYS = 5             # the direct "recent days" path (full daily resolution)
 
 # walk-forward evaluation
 EVAL_YEARS = 5.0

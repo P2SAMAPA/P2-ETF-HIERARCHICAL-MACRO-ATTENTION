@@ -58,24 +58,27 @@ class Data:
     def memb(self, t):
         m = self._memb.get(t)
         if m is None:
-            m = MC.membership(self.mp["month_id"], t, config.LOOKBACK, self.K) if self.has_macro else np.full((config.LOOKBACK, self.K), 1.0 / config.LOOKBACK, np.float32)
+            Ls = len(MC.lookback_idx(t, config.LOOKBACK, config.STRIDE))
+            m = MC.membership(self.mp["month_id"], t, config.LOOKBACK, self.K, config.STRIDE) if self.has_macro else np.full((Ls, self.K), 1.0 / Ls, np.float32)
             self._memb[t] = m
         return m
 
     def batch(self, days, shuffled=False):
-        L = config.LOOKBACK
         days = np.asarray(days)
         B = len(days)
-        idx = days[:, None] + np.arange(-L + 1, 1)[None, :]                       # (B, L)
+        off = np.arange(0, config.LOOKBACK, config.STRIDE)[::-1]                  # every STRIDE-th day of the long lookback, ending at day t
+        idx = days[:, None] - off[None, :]                                        # (B, Ls)
         valid = idx >= 0
-        Xw = self.F[np.maximum(idx, 0)] * valid[:, :, None, None]                 # (B, L, E, 3)
+        Xw = self.F[np.maximum(idx, 0)] * valid[:, :, None, None]                 # (B, Ls, E, 3)
+        ridx = days[:, None] + np.arange(-config.RECENCY_DAYS + 1, 1)[None, :]    # the last RECENCY_DAYS days at full daily resolution
+        Xr = self.F[np.maximum(ridx, 0)] * (ridx >= 0)[:, :, None, None]
         md = self.shuf[days] if shuffled else days
         if self.has_macro:
             tok, msk, summ = self.mp["tokens"][md], self.mp["mask"][md], self.mp["summary"][md]
         else:
             tok = np.zeros((B, self.K, self.Fm), np.float32); msk = np.zeros((B, self.K), np.float32); summ = np.zeros((B, self.Fs), np.float32)
         memb = np.stack([self.memb(int(t)) for t in days])                         # (B, L, K): the day -> month grid is calendar-based, never shuffled
-        return {"Xw": Xw.astype(np.float32), "memb": memb, "tok": tok, "mask": msk, "summ": summ, "y": self.y[days], "yok": self.yok[days]}
+        return {"Xw": Xw.astype(np.float32), "Xr": Xr.astype(np.float32), "memb": memb, "tok": tok, "mask": msk, "summ": summ, "y": self.y[days], "yok": self.yok[days]}
 
 
 # ---------------------------------------------------------------------------
@@ -120,7 +123,8 @@ def forward(p, b, mode, key=None, train=False):
         a = jnp.zeros((B, config.N_MONTHS))
         w = jnp.ones((B, L)) / L                                                                # uniform over days: no attention
     ctx = jnp.einsum("bl,blEd->bEd", w, v)
-    rec = v[:, -config.RECENCY_DAYS:].mean(axis=1)                                              # (B, E, d)
+    vr = jnp.tanh(b["Xr"] @ p["d1"] + p["db1"]) @ p["d2"] + p["db2"]                            # the last RECENCY_DAYS days at FULL daily resolution
+    rec = vr.mean(axis=1)                                                                       # (B, E, d)
     ms = jnp.tanh(summ @ p["s1"] + p["sb1"]) if macro_on else jnp.zeros((B, d))
     emb = jnp.broadcast_to(p["emb"][None], (B, E, p["emb"].shape[1]))
     z = jnp.concatenate([ctx, rec, emb, jnp.broadcast_to(ms[:, None, :], (B, E, d))], axis=-1)
@@ -236,4 +240,4 @@ def fit(data, hi, mode, steps=None, seed=0, log=None, gate=True):
     return (None if (gate and info["abstain"]) else best_p), info
 
 
-CODE_VERSION = config.CODE_VERSION
+CODE_VERSION = "2026-12-09.2"      # a LITERAL in every module: a file from another release is named by trainer.py

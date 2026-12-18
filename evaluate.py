@@ -221,4 +221,4 @@ def verdict(summary: Dict) -> Dict:
     return {"verdict": v, "reason": why + macro_note, "best_competitor": best, "ic_mean": m["ic_mean"], "ic_t": m["ic_t"], "net_bps": m["net_bps"], "active_share": act, "vs_best": pr}
 
 
-CODE_VERSION = config.CODE_VERSION
+CODE_VERSION = "2026-12-09.2"      # a LITERAL in every module: a file from another release is named by trainer.py

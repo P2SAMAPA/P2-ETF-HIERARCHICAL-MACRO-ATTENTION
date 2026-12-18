@@ -103,18 +103,22 @@ def build_macro(panel: Dict, macro_df: Optional[pd.DataFrame], cols=None) -> Opt
     return {"tokens": tokens, "mask": mask, "summary": summary, "month_id": mid, "first_ok": first_ok, "n_features": Fm, "n_summary": summary.shape[1], "cols": cols}
 
 
-def membership(mid: np.ndarray, t: int, L: int, K: int) -> np.ndarray:
-    """(L, K) matrix: row l = one-hot of the token that the l-th day of the lookback window ending at t belongs to (token K-1 = the current month, K-2 = the previous one, ...),
-    normalized per token so each token's days carry weight 1/(days of that month in the window): month-level attention weights are projected onto the daily grid."""
-    lo = t - L + 1
-    idx = np.arange(lo, t + 1)
+def lookback_idx(t: int, L: int, stride: int) -> np.ndarray:
+    """day indices of the long lookback ending at t, every `stride`-th day, always including t itself (oldest first)."""
+    return t - np.arange(0, L, stride)[::-1]
+
+
+def membership(mid: np.ndarray, t: int, L: int, K: int, stride: int = 1) -> np.ndarray:
+    """(L/stride, K) matrix: row l = one-hot of the token that the l-th sampled day of the lookback window ending at t belongs to (token K-1 = the current month, K-2 = the previous one, ...),
+    normalized per token so each token's days carry weight 1/(sampled days of that month in the window): month-level attention weights are projected onto the daily grid."""
+    idx = lookback_idx(t, L, stride)
     valid = idx >= 0
     rel = np.where(valid, mid[t] - mid[np.maximum(idx, 0)], 0)
     tok = np.clip(K - 1 - rel, 0, K - 1)
-    M = np.zeros((L, K), dtype=np.float32)
-    M[np.arange(L)[valid], tok[valid]] = 1.0
+    M = np.zeros((len(idx), K), dtype=np.float32)
+    M[np.arange(len(idx))[valid], tok[valid]] = 1.0
     cnt = np.maximum(M.sum(axis=0, keepdims=True), 1.0)
     return M / cnt
 
 
-CODE_VERSION = config.CODE_VERSION
+CODE_VERSION = "2026-12-09.2"      # a LITERAL in every module: a file from another release is named by trainer.py
