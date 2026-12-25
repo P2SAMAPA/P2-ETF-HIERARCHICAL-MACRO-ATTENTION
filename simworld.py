@@ -1,15 +1,14 @@
 """
-simworld.py  —  synthetic mixed-frequency ETF markets with a KNOWN slow macro regime and a KNOWN predictable component.
+simworld.py  —  synthetic markets with a KNOWN predictable component, run through the real features.build_panel.
 
-A hidden regime s in {+1, -1} switches on a MONTHLY clock (it stays for a month with probability STAY, so it lasts ~7 months on average). It is visible only through noisy daily macro series (VIX, T10Y2Y, DXY) whose
-LEVELS shift with the regime. ETF daily returns (unit variance, market factor + idiosyncratic noise) carry a predictable next-day component that depends on the world:
-  null               nothing is predictable
-  fast               a constant one-day cross-sectional reversal (macro is irrelevant)
-  macro_level        ETF-specific exposure to the regime:  pred_i = c * lambda_i * s
-  macro_event        irregular announcements (~8% of days): a spike in the macro series on that day, the ETFs react the NEXT day:  pred_i = c * lambda_i * e
-  macro_shock        a fresh macro shock g each MONTH (visible in the macro levels from day 1, only slowly in returns):  pred_i = c * lambda_i * g
-  macro_interaction  momentum in regime +1 and REVERSAL in regime -1:  pred_i = c * s * z_i   (daily behaviour driven by the macro environment rather than ordinary momentum)
-The amplitude c is set so that the predictable part is about `share` of an ETF's variance. Prices and the macro table are built from these series and passed through the REAL features.build_panel.
+A hidden macro regime in {0, 1, 2} switches on a MONTHLY clock (stays with probability STAY) and RECURS over the years. Macro series (VIX, T10Y2Y, DXY) shift with the regime, so it is partly readable.
+  null           nothing is predictable
+  fast           a constant one-day cross-sectional reversal (macro irrelevant)
+  regime_memory  every regime has its own ETF-specific mean return: pred_i = c * mu[regime, i]  (a slow effect that recurs: the case regime RETRIEVAL is built for; strongest at the 21-day horizon)
+  regime_fast    the same, but regimes last only ~2 months (recent returns cannot identify the regime quickly; the macro state can)
+  macro_leak     a month-level activity shock g_m drives the returns DURING month m; the official figure for month m is published on day 12 of month m+1. Offered as a proper (release-dated) and a
+                 LEAKY (observation-dated) FRED-like table: a pipeline that dates values by the period instead of the release would "predict" strongly.
+The amplitude is set so that the predictable part is about `share` of an ETF's daily variance.
 """
 
 import numpy as np
@@ -18,69 +17,73 @@ from typing import Dict
 
 import config
 import features as FE
+import fred as F
 
 STAY = 0.85
+STAY_FAST = 0.5          # regime_fast: regimes last about two months
 
 
-def make_world(kind: str, n: int = 1400, E: int = 20, share: float = 0.02, seed: int = 0) -> Dict:
+def make_world(kind: str, n: int = 2600, E: int = 20, share: float = 0.03, seed: int = 0) -> Dict:
     rng = np.random.default_rng(seed)
-    dates = pd.bdate_range("2019-01-02", periods=n)
+    dates = pd.bdate_range("2008-01-02", periods=n)
     mid = (dates.year * 12 + dates.month - 1).values
     months = np.unique(mid)
-    s_m = {}; s = 1.0
+    reg_m, s = {}, int(rng.integers(0, 3))
     for m in months:
-        if rng.random() > STAY:
-            s = -s
-        s_m[m] = s
-    s_t = np.array([s_m[m] for m in mid])
-    g_m = {m: rng.normal() for m in months}                                   # a fresh macro SHOCK each month (not persistent): visible in the macro series from the first day, only slowly in returns
+        if rng.random() > (STAY_FAST if kind == "regime_fast" else STAY):
+            s = int(rng.choice([k for k in range(3) if k != s]))
+        reg_m[m] = s
+    reg = np.array([reg_m[m] for m in mid])
+    g_m = {m: rng.normal() for m in months}
     g_t = np.array([g_m[m] for m in mid])
-    ev = rng.random(n) < 0.08                                                     # irregular macro ANNOUNCEMENTS on ~8% of days, each with a surprise g_e
-    e_t = np.where(ev, rng.normal(size=n), 0.0)
     tick = config.UNIVERSES["EQUITY_SECTORS"][:E]
-    beta = rng.uniform(0.6, 1.4, E); lam = rng.normal(size=E); lam -= lam.mean()
-    f = rng.normal(size=n)
-    u = rng.normal(size=(n, E))
-    z = beta[None, :] * f[:, None] * 0.6 + u
-    pred = np.zeros((n, E))                                                   # the predictable part of the NEXT day's return, known at day t
-    if kind == "macro_level":
-        base = s_t[:, None] * lam[None, :]
-    elif kind == "macro_event":
-        base = e_t[:, None] * lam[None, :]                                        # the NEXT day's return reacts to today's announcement
-    elif kind == "macro_shock":
+    beta = rng.uniform(0.6, 1.4, E)
+    mu = rng.normal(size=(3, E)); mu -= mu.mean(axis=1, keepdims=True)
+    lam = rng.normal(size=E); lam -= lam.mean()
+    f = rng.normal(size=n); u = rng.normal(size=(n, E))
+    z = 0.6 * beta[None, :] * f[:, None] + u
+    if kind == "fast":
+        xs = z - z.mean(axis=1, keepdims=True); base = -xs
+    elif kind in ("regime_memory", "regime_fast"):
+        base = mu[reg]
+    elif kind == "macro_leak":
         base = g_t[:, None] * lam[None, :]
-    elif kind in ("fast", "macro_interaction"):
-        xs = z - z.mean(axis=1, keepdims=True)
-        base = (-xs) if kind == "fast" else (s_t[:, None] * xs)
     else:
         base = np.zeros((n, E))
+    pred = np.zeros((n, E))
     if kind != "null":
-        c = np.sqrt(share / max(1e-9, np.var(base)))
-        pred = c * base
-    r = np.zeros((n, E)); r[0] = z[0]
-    r[1:] = z[1:] + pred[:-1]                                                 # day t+1's return includes the component known at t
-    # macro observables: LEVELS shift with the regime (month-by-month), plus daily noise
+        pred = np.sqrt(share / max(1e-9, np.var(base))) * base
+    r = np.zeros((n, E)); r[0] = z[0]; r[1:] = z[1:] + pred[:-1]
     def ar(x, a_):
         out = np.zeros(len(x))
         for t in range(1, len(x)):
             out[t] = a_ * out[t - 1] + x[t]
         return out
-    drv = g_t if kind == "macro_shock" else s_t                                 # what the macro LEVELS reveal: the monthly shock in macro_shock, else the regime
-    vix = np.exp(np.log(18) + 0.14 * drv + 0.14 * ar(rng.normal(0, 0.22, n), 0.96))              # a regime shift that is comparable to the noise: the regime is only PARTLY readable
-    t10 = 0.5 - 0.25 * drv + 0.28 * ar(rng.normal(0, 0.14, n), 0.97)
-    dxy = 100 * np.exp(0.02 * drv + 0.025 * ar(rng.normal(0, 0.14, n), 0.97))
-    if kind == "macro_event":                                                     # the announcement shows up in the macro series on ITS DAY only (a spike), invisible in returns until the reaction
-        vix = vix * np.exp(0.55 * e_t); t10 = t10 - 0.45 * e_t; dxy = dxy * np.exp(0.02 * e_t)
+    shift = np.array([[0.0, 0.0, 0.0], [0.16, -0.22, 0.02], [-0.12, 0.25, -0.02]])[reg]                  # regime-dependent macro levels (readable, but noisy)
+    vix = np.exp(np.log(18) + shift[:, 0] + 0.14 * ar(rng.normal(0, 0.22, n), 0.96))
+    t10 = 0.5 + shift[:, 1] + 0.28 * ar(rng.normal(0, 0.14, n), 0.97)
+    dxy = 100 * np.exp(shift[:, 2] + 0.025 * ar(rng.normal(0, 0.14, n), 0.97))
     macro = pd.DataFrame({"VIX": vix, "T10Y2Y": t10, "DXY": dxy}, index=dates)
     prices = pd.DataFrame(100 * np.exp(np.cumsum(0.01 * r, axis=0)), index=dates, columns=tick)
-    return {"prices": prices, "macro": macro, "tickers": tick, "regime": s_t, "kind": kind, "pred": pred, "lam": lam}
+    out = {"prices": prices, "macro": macro, "tickers": tick, "regime": reg, "kind": kind, "pred": pred, "fred_table": None, "fred_leaky": None}
+    if kind == "macro_leak":
+        mon = pd.DatetimeIndex([pd.Timestamp(year=m // 12, month=m % 12 + 1, day=1) for m in months])
+        val = np.array([g_m[m] for m in months]) + rng.normal(0, 0.3, len(months))                 # the published figure: the shock plus measurement noise
+        rel = mon + pd.offsets.MonthBegin(1) + pd.Timedelta(days=11)                                  # published on day 12 of the NEXT month
+        df = pd.DataFrame({"date": mon, "value": val, "release": rel})
+        spec = {"transform": "level", "fixed_lag": 40, "max_lag": 75}
+        s_ok, _ = F.to_known_series(df, spec)
+        s_lk, _ = F.to_known_series(df.assign(release=df["date"]), {**spec, "fixed_lag": 0, "max_lag": 0})        # LEAKY: the figure dated by the period it describes
+        out["fred_table"] = F.known_table({"activity": s_ok}, dates)
+        out["fred_leaky"] = F.known_table({"activity": s_lk}, dates)
+    return out
 
 
-def make_panel(kind: str, n: int = 1400, E: int = 20, share: float = 0.02, seed: int = 0) -> Dict:
+def make_panel(kind: str, n: int = 2600, E: int = 20, share: float = 0.03, seed: int = 0) -> Dict:
     w = make_world(kind, n, E, share, seed)
     p = FE.build_panel(w["prices"], w["macro"], w["tickers"], "SIM_" + kind)
-    p["macro_df"] = w["macro"]; p["regime"] = w["regime"]; p["kind"] = kind
+    p["macro_df"] = w["macro"]; p["fred_table"] = w["fred_table"]; p["fred_leaky"] = w["fred_leaky"]; p["regime"] = w["regime"]; p["kind"] = kind
     return p
 
 
-CODE_VERSION = "2026-12-09.2"      # a LITERAL in every module: a file from another release is named by trainer.py
+CODE_VERSION = config.CODE_VERSION
