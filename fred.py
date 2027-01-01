@@ -115,4 +115,4 @@ def load_fred(dates: pd.DatetimeIndex, api_key: Optional[str] = None, specs: Opt
     return known_table(known, dates), status
 
 
-CODE_VERSION = config.CODE_VERSION
+CODE_VERSION = "2026-12-19.1"      # a LITERAL in every module: a file from another release is named by trainer.py

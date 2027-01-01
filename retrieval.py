@@ -70,4 +70,4 @@ def explain(mp: Dict, y: np.ndarray, h: int, t: int, top: int = 8):
     return out
 
 
-CODE_VERSION = config.CODE_VERSION
+CODE_VERSION = "2026-12-19.1"      # a LITERAL in every module: a file from another release is named by trainer.py

@@ -28,4 +28,4 @@ def forward_targets(panel, h: int):
     return y, fwd
 
 
-CODE_VERSION = config.CODE_VERSION
+CODE_VERSION = "2026-12-19.1"      # a LITERAL in every module: a file from another release is named by trainer.py
