@@ -1,51 +1,69 @@
-# P2-ETF-HIERARCHICAL-MACRO-ATTENTION — Hierarchical Mixed-Frequency Financial Learning
+# P2-ETF-HIERARCHICAL-MACRO-ATTENTION v2 — regime retrieval on a release-dated macro layer
 
-Predicts the **top 3 ETFs for the next US trading day** (highest expected next-day return, ranked cross-sectionally) with a two-level model: a **daily ETF layer** and a **slower macro layer** joined by hierarchical cross-attention.
+Predicts the **top 3 ETFs for the next US trading day** (the primary output), and for 5- and 21-day holds (secondary, research), from a two-level model: a daily ETF layer and a slow macro layer joined by **regime retrieval**.
 
-## The cited paper (verified)
-Oliveira, Wood, Zohren, Cucuringu & Fujita, **"Macro-aware time series forecasting via hierarchical mixed-frequency attention models"**, arXiv:2606.00624 (30 May 2026; Kieran Wood is the second author). Its mechanism: attention queries and keys on a **monthly macro grid**, values that keep the
-**daily** market information, and the monthly weights **projected onto the daily grid**. It studies **55 futures** (time-series momentum and carry), not ETF next-day ranking, and itself lists walk-forward re-estimation and transaction-cost-aware evaluation as future work.
-Its ablations (an LSTM with the same macro features does worse; shuffling the macro contexts hurts) are replicated here as the `flat` and `hier_shuffled` controls.
+## Why v2 (what v1 showed on real data)
+v1 (a learned hierarchical attention network, evaluated on the last 5 years) never passed its held-out gate in 15 refit blocks, and the attention added nothing over the same macro summary; the network was also a less efficient learner than LightGBM. Its macro layer had only VIX, T10Y2Y and DXY.
+v2 changes four things, **all fixed before any real-data run** (the results file stores a fingerprint of these settings; the dashboard prints it, so a changed setting is visible):
+1. **Evaluation from 2013-01-02** with annual refits (about 14 blocks, ~3,400 days) instead of the last 5 years.
+2. **Three horizons**: 1 day (primary) and 5 / 21 days. The secondary horizons are six extra tests, so they need IC t >= 2.5 (paired t >= 2.5 against the best competitor) to count; they are evaluated on NON-OVERLAPPING periods (every h-th day) with costs charged per rebalance.
+3. **Release-dated FRED macro data** (below) in addition to VIX / T10Y2Y / DXY from the master data.
+4. **A simpler model**: the attention network is replaced by **regime retrieval** (a nearest-neighbour attention over months) feeding a **LightGBM LambdaRank** ranker, averaged over 2 seeds; after the held-out gate passes it is **refit on ALL data up to the refit date, including the held-out year** (v1's live model never saw the most recent year).
 
-## What the macro layer is built from (a limit you should know)
-The shared dataset has only **VIX, T10Y2Y and DXY** (daily, market-based) for the full history; the credit spreads start around 2022 and are not used. There is **no weekly claims, CPI or employment data**. The "slow layer" is therefore built from
-**weekly and monthly aggregates of those three series plus market-wide state derived from the ETFs themselves** (monthly sum of the equal-weight vol-scaled return, mean cross-sectional dispersion). That is a weaker test of the paper's idea than real macro releases would be.
-Genuine low-frequency series can be added later; they would need publication lags to avoid look-ahead.
+## The cited paper
+Oliveira, Wood, Zohren, Cucuringu & Fujita, "Macro-aware time series forecasting via hierarchical mixed-frequency attention models", arXiv:2606.00624 (2026): monthly macro keys/queries, daily values, weights projected onto the daily grid; studied on 55 futures (momentum and carry), not ETF next-day ranking; walk-forward re-estimation and cost-aware evaluation are listed there as future work.
 
-## Method
-* **Macro tokens** (`macro.py`): for each day, 13 monthly tokens = the current month-to-date plus the 12 previous completed months; per series a trailing 5-year level z-score, the change since the previous month-end and the within-month variability, plus the two market-wide features; expanding (causal) standardization. A completed month's token never contains anything after its own month end (tested).
-* **Network** (`model.py`, JAX, ~4k parameters): daily embeddings of the last 252 days (every second day, plus the last 5 days at full resolution) -> **query = current month's token, keys = all monthly tokens** -> monthly weights, **projected onto the daily grid** and used to re-weight the daily embeddings;
-  head = [regime-weighted history, recent days, ETF embedding, macro summary] plus a low-rank ETF x macro bilinear term. Modes: `hier`, `flat` (same macro summary, no attention), `fast` (no macro), `hier_shuffled` (each day's macro replaced by that of a random EARLIER day).
-* **Training**: MSE on the vol-scaled relative next-day return, AdamW-style decay, cosine learning rate; before every refit the last 252 days are held out: the **first half selects the checkpoint, the second half (never used for selection) decides whether the model speaks** (held-out IC t >= 1.65), otherwise it **abstains**.
-* **Competitors on identical rows** (the verdict compares with the best): `flat`, `fast`, rolling ridge, fixed ridge, LightGBM, **LightGBM + macro + ETF id**, **per-ETF ridge + macro**, momentum. `hier_shuffled` is a control, not a competitor.
-* **Verdict**: Supported = IC t >= 1.65 AND beats the best competitor (paired t >= 1.65) AND the daily top-3 pays after 15 bps round trip; Suggestive = IC t >= 1 and beats it with t >= 1; otherwise Not supported. The reason also reports whether the macro layer contributes (hier vs fast and vs shuffled).
+## Macro layer (needs the `FRED_API_KEY` secret)
+Series (`config.FRED_SERIES`): initial claims (4-week average, weekly), NFCI (weekly), unemployment, payrolls (12-month change), CPI (12-month change) (monthly), Baa spread, 10-year breakeven, 10-year real yield, 2-year yield, WTI (daily), plus VIX, T10Y2Y, DXY from the master data.
+**Every value is dated by the day it was first published.** FRED is asked for the initial release of each observation (`output_type=4` over the full real-time period, verified in the FRED API documentation); each row's `realtime_start` is its first-publication day and is used when plausible (observation date <= release <= observation date + `max_lag`).
+Otherwise (archive artefacts: observations that pre-date ALFRED's vintage archive show the archive's first day) the value is assumed public `fixed_lag` calendar days after its observation date (conservative: e.g. 45 days for CPI, 38 for payrolls and unemployment). A day's feature row only ever contains values public on or before that day (tested).
+Initial-release values are used, so later revisions never leak backwards. If the key is missing or a series fails, the series is skipped and reported (dashboard tab "Macro data"); the rest of the run continues.
+Features per series: the trailing 5-year z-score of the level and the 21- and 63-day changes (standardized with expanding statistics), plus two market-wide features from the ETFs (month-to-date equal-weight return, dispersion).
 
-## Validation (synthetic mixed-frequency markets with a KNOWN predictable component; 2 seeds each, 1500 days, 400 evaluated, same code path as real data)
-| world (predictable share) | verdicts | hier IC (active) | flat IC | fast IC | shuffled IC | best feature model | hier minus fast / shuffled / flat (mean paired t) |
-|---|---|---|---|---|---|---|---|
-| null (2%) | Not supported x2 | -0.006 (32%) | -0.006 | +0.000 | -0.004 | ridge_macro +0.025 | -0.67 / -0.15 / -0.21 |
-| fast (5%) | Not supported x2 | +0.113 (100%) | +0.110 | +0.109 | +0.106 | fixed_ridge +0.189 | +0.86 / +1.41 / +1.26 |
-| macro_event (10%) | Not supported x2 | +0.035 (82%) | +0.036 | +0.000 | -0.010 | ridge_macro +0.052 | +2.73 / +3.16 / -0.90 |
-| macro_interaction (6%) | Not supported x2 | +0.000 (0%) | +0.000 | +0.000 | +0.000 | lgbm_macro +0.141 | +0.00 / +0.00 / +0.00 |
+## Regime retrieval
+For day t, take the completed months before the current month whose h-day outcomes are already realized (last day of the month + h <= t), measure the distance between today's macro state and each month's end-of-month state, keep the K=24 nearest with weights exp(-d / median d), and give each ETF the
+weighted average of its mean relative outcome in those months. Only months whose outcomes are already known are used (tested: rewriting the future leaves every earlier retrieval value unchanged).
+
+## Ranker, gate, controls
+* Features per (day, ETF): 13 daily features, the macro state, the retrieval features, ETF id. LightGBM LambdaRank (relevance = the quintile of the relative outcome within the day), labels enter training only once realized (rows s <= refit date - h).
+* **Gate**: the last 252 labelled days before each refit are held out: the first half chooses the number of trees, the second half (never used for selection) must give a held-out IC with t >= 1.65 or the model **abstains** for that block (IC counted as 0, no trade). For h > 1 the daily ICs of overlapping outcomes are strongly autocorrelated, so the t-statistic uses n/h effective observations
+  (the raw statistic had a spread of 1.5 at 5 days and 4.8 at 21 days in the null world and would have let 14% and 36% of null fits pass; the adjusted one gave 7% and 0% in 14 fits each).
+* **Competitors on identical rows** (the verdict compares with the best): the same model without retrieval (`macro_rank`), without macro (`lgbm_rank`), LightGBM regression (the earlier competitor), rolling and fixed ridge, per-ETF ridge + macro, momentum.
+  **Controls** (not competitors): the engine with a regression loss, and with macro/retrieval taken from a random earlier day (the paper's shuffled-macro control).
+* **Verdict** (per horizon): Supported = IC t >= 1.65 (2.5 for 5/21 days) AND beats the best competitor (paired t at the same level) AND the top 3 pays after 15 bps round trip; Suggestive = IC t >= 1.0 (2.0) and beats it at that level; otherwise Not supported.
+
+## Validation (synthetic markets with a known predictable component; 2 seeds per world; 2,600 days, the last 1,000 evaluated in 4 annual blocks; the SAME code path as real data)
+| world (predictable share) | macro figure dated by | horizon | verdicts | engine IC (active) | no-retrieval IC | no-macro IC | shuffled-macro IC | engine - no-macro (t) | engine - shuffled (t) |
+|---|---|---|---|---|---|---|---|---|---|
+| null (3%) | proper | 1d | Not supported x2 | +0.001 (13%) | +0.000 | +0.000 | +0.000 | +0.2 | +0.2 |
+| null (3%) | proper | 5d | Not supported x2 | +0.000 (0%) | +0.000 | +0.000 | n/a | +0.0 | n/a |
+| null (3%) | proper | 21d | Not supported x2 | -0.007 (12%) | +0.000 | +0.003 | n/a | -0.9 | n/a |
+| fast (4%) | proper | 1d | Not supported x2 | +0.172 (100%) | +0.172 | +0.170 | +0.172 | +0.9 | +0.2 |
+| regime_fast (4%) | proper | 1d | Supported x1, Suggestive x1 | +0.127 (100%) | +0.122 | +0.113 | +0.111 | +3.8 | +4.1 |
+| regime_fast (4%) | proper | 21d | Not supported x2 | +0.396 (100%) | +0.377 | +0.284 | n/a | +4.3 | n/a |
+| macro_leak (3%) | proper | 1d | Not supported x2 | +0.007 (13%) | +0.020 | +0.025 | +0.016 | -3.8 | -2.2 |
+| macro_leak (3%) | leaky | 1d | Not supported x2 | +0.067 (75%) | +0.060 | +0.025 | +0.019 | +6.6 | +7.6 |
+| macro_leak (3%) | no_fred | 1d | Not supported x2 | +0.017 (37%) | +0.024 | +0.025 | +0.012 | -2.0 | +1.2 |
 
 How to read it:
-* **It stays quiet when there is nothing** (null): measured separately, the gate's false-positive rate on 20 null fits was 5% (1 of 20; gate t mean -0.06, sd 1.2). A per-ETF macro ridge that showed +0.025 in the 2-seed null was chance (24 seeds: mean IC -0.004).
-* **It uses macro information when macro is necessary** (macro_event): hier beats fast-only and the shuffled-macro control clearly, exactly as the paper's ablations predict.
-* **The attention adds nothing over the same macro summary**: hier vs flat is not positive in any world.
-* **The network is a less efficient learner than the classical alternatives at this sample size**: in the one-day-reversal world and in the macro_event world the ridge / LightGBM models reach a higher IC, and in macro_interaction the network abstains while LightGBM-with-macro finds the effect. So "Not supported" is the expected verdict whenever the best competitor is stronger.
-* The seed-to-seed spread of IC is about 1.25x what independent days would imply, so the t-statistics are mildly liberal.
+* **Quiet when nothing is there** (null): every verdict is Not supported; a ranker was allowed to speak in 5 of 88 gated null fits (5.7%; nominal 5%).
+* **The release dating matters** (macro_leak): a monthly activity figure that drives returns during the month is published after it ends. Dated by release, the engine's IC is about zero (the figure cannot help before it is public); dated by the period it describes it jumps from +0.007 to +0.067 (no figure at all: +0.017), an illusion. The pipeline dates by release.
+* **Macro and retrieval help where macro is informative** (regime_fast): the engine beats the no-macro ranker and the shuffled-macro control significantly at 1 day and even more at 21 days; retrieval adds only a little beyond the macro state itself.
+* **Where it is not informative** (fast) the engine matches the no-macro ranker and the classical models do as well or better, so "Not supported" is the verdict whenever the best competitor is at least as good.
+* Honest limit of the synthetic worlds: persistent effects are also visible in the ETFs' own recent returns, so it is hard to make macro strictly necessary; the controls therefore show a small edge, not a large one.
 
 ## Runtime
-Measured on synthetic prices at production scale (43 ETFs, 4,900 days): about 91 s per refit block with all four network variants and the competitors; a full run (3 universes, 5 blocks each, plus final fits) is estimated at about 20 minutes against the 60-minute workflow limit.
+Measured on synthetic data at production scale (43 ETFs, 4,900 days, 13 macro series): about 65 s per refit block for every variant at every horizon at the largest training size, so about 10 minutes for a large universe (14 blocks) and about 25 minutes for the whole daily run (3 universes + live fits) against the 60-minute workflow limit.
 
-## NOT done / not verified
-* **Not run on real data.** The most likely real-data outcome, given every earlier engine and these validation results, is "Not supported".
-* A single-seed-per-world validation of 2 seeds is small; the gate calibration (20 null fits) and the competitor null check (24 seeds) are separate.
-* The macro layer uses only three daily market series (see above); the paper's setting uses genuine macro data.
-* Hyper-parameters (lookback 252, 13 monthly tokens, 300 steps, gate 1.65) were set on the synthetic worlds only.
+## NOT verified
+* **Not run on real data; the real FRED responses were not seen.** The FRED requests were tested against mock responses in the documented JSON layout (including the `realtime_start` field and "." for missing values), not against the live API. The first-release-date handling relies on ALFRED's `output_type=4`; if a series fails to load, the run says which and continues.
+* The availability fallback (fixed lags) is a judgement call; release times within a day are not modelled (values are treated as known from the release day's close).
+* Hyper-parameters (K = 24, trees grid, gate level, lags) were set on the synthetic worlds and the documentation only, never on the real data.
+* Six engines before this one found no tradeable daily edge; the most likely real-data outcome here is also "Not supported".
 
-## Files
-`config.py` · `features.py` (panel) · `macro.py` (tokens, month grid) · `model.py` (network, training, gate) · `evaluate.py` (walk-forward, competitors, verdict) · `simworld.py` · `validation.py` · `trainer.py` · `streamlit_app.py` · `push_results.py` · `data_manager.py` · `us_calendar.py` · `validation_results.json` · `.github/workflows/daily_run.yml`.
+## Setup
+Add the repository secret **FRED_API_KEY** (GitHub -> Settings -> Secrets and variables -> Actions) next to `HF_TOKEN`. Run `python trainer.py`; results go to `P2SAMAPA/p2-etf-hier-macro-attn-results`.
 Every module carries a literal `CODE_VERSION`; `trainer.py` refuses a mixed set and names the stale file - **replace all files together**.
 
-Run: `python trainer.py` (needs `HF_TOKEN`; results go to `P2SAMAPA/p2-etf-hier-macro-attn-results`; the dashboard reads them). Not financial advice.
+## Files
+`config.py` (pre-registered settings) · `fred.py` · `macro.py` · `retrieval.py` · `targets.py` · `evaluate.py` · `simworld.py` · `validation.py` · `trainer.py` · `streamlit_app.py` · `features.py` · `push_results.py` · `data_manager.py` · `us_calendar.py` · `validation_results.json` · `.github/workflows/daily_run.yml`. Not financial advice.
