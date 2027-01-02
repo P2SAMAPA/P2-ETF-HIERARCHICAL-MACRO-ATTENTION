@@ -76,4 +76,4 @@ def build_macro(panel: Dict, macro_df: Optional[pd.DataFrame], fred_table: Optio
     return {"Fz": Fz, "month_id": mid, "month_last": month_last, "names": names, "n_features": Fz.shape[1], "first_ok": first_ok, "cols": cols}
 
 
-CODE_VERSION = config.CODE_VERSION
+CODE_VERSION = "2026-12-19.1"      # a LITERAL in every module: a file from another release is named by trainer.py

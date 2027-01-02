@@ -86,4 +86,4 @@ def make_panel(kind: str, n: int = 2600, E: int = 20, share: float = 0.03, seed:
     return p
 
 
-CODE_VERSION = config.CODE_VERSION
+CODE_VERSION = "2026-12-19.1"      # a LITERAL in every module: a file from another release is named by trainer.py

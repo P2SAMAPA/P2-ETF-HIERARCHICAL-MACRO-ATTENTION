@@ -77,8 +77,9 @@ def topn_series(score, fwd, top_n=None, cost_bps=None):
     return gross, net
 
 
-def _ic_rows(score, y, t_of_row):
-    """mean daily IC and its t from row-level scores"""
+def _ic_rows(score, y, t_of_row, h=1):
+    """mean daily IC and its t. For h > 1 the outcomes of consecutive days OVERLAP (h-1 of h days shared), so the daily ICs are strongly autocorrelated: the t-statistic is computed with
+    n/h effective observations (returns ic, t_adjusted, t_raw)."""
     out = []
     for t in np.unique(t_of_row):
         m = t_of_row == t
@@ -87,8 +88,10 @@ def _ic_rows(score, y, t_of_row):
             out.append((a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum()))
     out = np.array(out)
     if len(out) < 5 or out.std(ddof=1) == 0:
-        return 0.0, 0.0
-    return float(out.mean()), float(out.mean() / (out.std(ddof=1) / np.sqrt(len(out))))
+        return 0.0, 0.0, 0.0
+    t_raw = float(out.mean() / (out.std(ddof=1) / np.sqrt(len(out))))
+    n_eff = max(len(out) / float(h), 1.0)
+    return float(out.mean()), float(out.mean() / (out.std(ddof=1) / np.sqrt(n_eff))), t_raw
 
 
 class Ctx:
@@ -190,11 +193,11 @@ def fit_predict(ctx: Ctx, variant: str, h: int, b0: int, days, seed: int = 0, n_
         mdl = _fit(variant, Xtr, ttr, ytr, seed, max(config.TREES_GRID))
         best_k, best_ic = config.TREES_GRID[0], -9.0
         for k in config.TREES_GRID:
-            ic, _ = _ic_rows(mdl.predict(Xs, num_iteration=k), ys, ts_)
+            ic, _, _ = _ic_rows(mdl.predict(Xs, num_iteration=k), ys, ts_, h)
             if ic > best_ic:
                 best_k, best_ic = k, ic
-        g_ic, g_t = _ic_rows(mdl.predict(Xg, num_iteration=best_k), yg, tg_)
-        info.update({"trees": best_k, "sel_ic": best_ic, "gate_ic": g_ic, "gate_t": g_t, "abstain": not (g_ic > 0 and g_t >= config.GATE_T)})
+        g_ic, g_t, g_raw = _ic_rows(mdl.predict(Xg, num_iteration=best_k), yg, tg_, h)
+        info.update({"trees": best_k, "sel_ic": best_ic, "gate_ic": g_ic, "gate_t": g_t, "gate_t_raw": g_raw, "abstain": not (g_ic > 0 and g_t >= config.GATE_T)})
         if info["abstain"]:
             return None, info
         k_final = best_k
@@ -365,4 +368,4 @@ def verdict(summary_h: Dict, h: int) -> Dict:
     return {"verdict": v, "reason": why + note, "best_competitor": best, "ic_mean": m["ic_mean"], "ic_t": m["ic_t"], "net_bps": m["net_bps"], "active_share": act, "vs_best": pr, "threshold_t": t_sup}
 
 
-CODE_VERSION = config.CODE_VERSION
+CODE_VERSION = "2026-12-19.1"      # a LITERAL in every module: a file from another release is named by trainer.py
